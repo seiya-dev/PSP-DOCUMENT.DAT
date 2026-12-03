@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ctypes
+import secrets
 import struct
 from dataclasses import dataclass
 from typing import Optional, Dict, Tuple
@@ -596,3 +597,38 @@ def bbox_decrypt_blob(blob: bytes) -> Tuple[bytes, bytes]:
         _raise(outbuf_len, 'BBox: Blob decrypt failed, bad output data')
     
     return bytes(outbuf[:outbuf_len]), bytes(secure_install_id)
+
+def bbox_encrypt_blob(blob: bytes, secure_install_id: bytes) -> bytes:
+    """Return a type-1 PGD container encrypted with the given 16-byte ID."""
+    if len(secure_install_id) != 16:
+        _raise(ERROR_INVALID_ARG, 'secure_install_id must be 16 bytes')
+    if len(blob) > 0xFFFFFFFF:
+        _raise(ERROR_INVALID_ARG, 'PGD payload size exceeds the 32-bit limit')
+    
+    box_type = 1
+    block_size = 0x400
+    header = bytearray(0x90)
+    struct.pack_into('<4sII', header, 0, b'\x00PGD', 1, box_type)
+    header_key = secrets.token_bytes(16)
+    data_key = secrets.token_bytes(16)
+    header[0x10:0x20] = header_key
+    
+    payload = bytearray(blob)
+    payload.extend(bytes(-len(blob) % 16))
+    # BBCipher applies the same XOR stream in both directions.
+    bbox_decrypt(payload, 0, secure_install_id, data_key, box_type)
+    
+    table = bytearray()
+    for offset in range(0, len(payload), block_size):
+        block = payload[offset:offset + block_size]
+        table.extend(bbox_mac_gen(block, secure_install_id, box_type))
+    
+    descriptor = bytearray(0x30)
+    descriptor[:0x10] = data_key
+    struct.pack_into('<4I', descriptor, 0x10, 0, len(blob), block_size, len(header))
+    bbox_decrypt(descriptor, 0, secure_install_id, header_key, box_type)
+    header[0x30:0x60] = descriptor
+    header[0x60:0x70] = bbox_mac_gen(table, secure_install_id, box_type)
+    header[0x70:0x80] = bbox_mac_gen(header[:0x70], secure_install_id, box_type)
+    header[0x80:0x90] = bbox_mac_gen(header[:0x80], _DNAS_KEY1, box_type)
+    return b''.join((header, payload, table))
