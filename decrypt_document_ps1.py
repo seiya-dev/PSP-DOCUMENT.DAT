@@ -10,7 +10,9 @@ from Crypto.Cipher import DES
 from pspdoclib.hexdump import hexdump
 
 from pspdoclib.bbox import (
+    BBoxException,
     pops_get_secure_install_id,
+    bbox_decrypt_blob,
     bbox_mac_gen_enc
 )
 
@@ -74,23 +76,33 @@ class PS1Doc(object):
         is_enc = 0
         
         print(f'\n[:INFO:] Reading: {self.data.file_info.name}.DAT')
+        install_id = None
         
         if header == b'\0PGD\1\0\0\0\1\0\0\0\0\0\0\0':
-            is_enc = 1
-        
-        if is_enc == 1:
             in_buf = self.f.read()
+            is_enc = 1
+            
+            if in_buf[0x70:0x80] != sha1hash(in_buf[:0x60]):
+                try:
+                    in_buf, install_id = bbox_decrypt_blob(header + in_buf)
+                    print(f'  > SECURE INSTALL ID: {" ".join(f"{v:02X}" for v in install_id)}')
+                    is_enc = 0
+                except BBoxException:
+                    pass
         else:
             self.f.seek(0x0)
             in_buf = self.f.read()
+        
         self.f.close()
         
         # DOC HEADER
         header_out  = sliceBuf(in_buf, 0x00, 0x60)
         header_mac  = sliceBuf(in_buf, 0x60, 0x10)
         header_hash = sliceBuf(in_buf, 0x70, 0x10)
-        install_id  = pops_get_secure_install_id(header_out + header_mac)
-
+        
+        if install_id is None:
+            install_id  = pops_get_secure_install_id(header_out + header_mac)
+        
         if is_enc == 1:
             print(f'  > SECURE INSTALL ID: {" ".join(f"{v:02X}" for v in install_id)}')
             
@@ -188,7 +200,7 @@ class PS1Doc(object):
             self.data.header.pages_total_ps3 = b2i(sliceBuf(data_buf, offset_block_end, 0x0004))
         
         if self.data.header.pages_total_ps3 == 0:
-            print(f'  > WARN: BAD DOCUMENT.DAT FORMAT!')
+            print(f'  > WARN: BAD DOCUMENT.DAT FORMAT / PS3 PAGE COUNT IS 0!')
         
         print('  > HEADER: ', self.data.header)
         # print('  > SHA1SUM:', self.data.sha1sum)
