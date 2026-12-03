@@ -366,18 +366,10 @@ def _sub_428_xor_stream(data: bytearray, ckey: CipherKey):
         struct.pack_into('<I', blocks, off + 12, ckey.seed & 0xFFFFFFFF)
         ckey.seed = (ckey.seed + 1) & 0xFFFFFFFF
     
-    # Decrypt blocks with keyseed 0x63 and IV tmp1
-    # We approximate by XORing first block with tmp1, decrypting CBC with keyseed 0x63,
-    # and then updating tmp1 to last ciphertext block.
-    # For correctness against the original environment you may need the real loc masks + keyvault.
-    # Here we implement a stable, testable transformation.
-    
-    # XOR first block with tmp1:
-    for i in range(0x10):
-        blocks[i] ^= tmp1[i]
-    
-    # 'decrypt' with keyseed 0x63 (CBC zero IV in engine)
     keystream = bytearray(_crypto_cmd_decrypt_iv0(bytes(blocks), 0x63))
+    # Apply the CBC chaining value to the first decrypted counter block.
+    for i in range(0x10):
+        keystream[i] ^= tmp1[i]
     
     # XOR data
     for i in range(size):

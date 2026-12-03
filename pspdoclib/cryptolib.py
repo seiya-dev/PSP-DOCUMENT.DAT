@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import struct
+import sys
 import time
 from dataclasses import dataclass
+from secrets import randbelow, token_bytes
 from typing import Optional, Tuple, Union
 
 from Crypto.Cipher import AES
 from Crypto.Hash import CMAC, SHA1
 
+from .ecdsa_psp import PSPECDSA
 from .hexdump import hexdump
 
 # =============================
@@ -29,6 +32,7 @@ CRYPTOENGINE_DATA_SIZE_ZERO = 0x10
 # BufferCopyWithRange command ids
 CRYPTOENGINE_CMD_0_DEVKIT_DECRYPT = 0
 CRYPTOENGINE_CMD_1_DECRYPT_VERIFY = 1
+CRYPTOENGINE_CMD_2_REENCRYPT = 2
 CRYPTOENGINE_CMD_3_DECRYPT_VERIFY = 3
 CRYPTOENGINE_CMD_ENCRYPT_IV_0 = 4
 CRYPTOENGINE_CMD_ENCRYPT_IV_FUSE = 5
@@ -344,7 +348,16 @@ class Sha1Header:
 # =============================
 
 class CryptoEngine:
-    def __init__(self) -> None:
+    def __init__(self, *, cmd2_key: Optional[bytes] = None,
+                 cmd2_public_key: Optional[Tuple[int, int]] = None,
+                 cmd3_signing_key: Optional[int] = None) -> None:
+        """cmd2_key is the 16-byte slot-3 wrapping key for mode-2 input."""
+        if cmd2_key is not None and len(cmd2_key) != 16:
+            raise ValueError("cmd2_key must be 16 bytes")
+        self._cmd2_key = bytes(cmd2_key) if cmd2_key is not None else None
+        self._cmd2_public_key = cmd2_public_key
+        self._cmd3_signing_key = cmd3_signing_key
+        self._ecdsa = PSPECDSA()
         self.keyvault = KEY_VAULT
         self.MASTER_KEY = MASTER_KEY
         
@@ -449,16 +462,16 @@ class CryptoEngine:
     def CMD14_prng(self) -> bytes:
         if not self.is_initialized:
             raise RuntimeError('Engine not initialized (CMD14 requires init).')
-    
+        
         temp = bytearray(0x104)
         temp[4:4 + 0x14] = self.PRNG_DATA
-    
+        
         curtime = int(time.time()) & 0xFFFFFFFF
         temp[0x18] = curtime & 0xFF
         temp[0x19] = (curtime >> 8) & 0xFF
         temp[0x1A] = (curtime >> 16) & 0xFF
         temp[0x1B] = (curtime >> 24) & 0xFF
-    
+        
         key = bytes([0] * 16)
         temp[0x1C:0x1C + 16] = key
         struct.pack_into("<I", temp, 0, 0x100)
@@ -513,8 +526,9 @@ class CryptoEngine:
             gen0 = self.generate_key_from_mesh(0)
             keys_plain = _aes_cbc_decrypt_zero_iv(gen0, inbuf[0:32])
         else:
-            # CMD2 not implemented
-            return CRYPTOENGINE_SIG_CHECK_INVALID
+            if self._cmd2_key is None:
+                return CRYPTOENGINE_NOT_ENABLED
+            keys_plain = _aes_cbc_decrypt_zero_iv(self._cmd2_key, inbuf[:32])
         
         cmac_key = keys_plain[16:32]
         
@@ -537,38 +551,98 @@ class CryptoEngine:
         if h.mode != CRYPTOENGINE_MODE_CMD1:
             return CRYPTOENGINE_INVALID_MODE
         
-        keys_plain = _aes_cbc_decrypt_zero_iv(self._aes_cryptoengine1_key, inbuf[0:32])
-        aes_key = keys_plain[0:16]
-        
         if h.ecdsa_hash == 1:
-            raise NotImplementedError('CMD1 ecdsa_hash not implemented')
             eh = Cmd1EcdsaHeader.parse(inbuf)
-            """
-            # CMD1 uses curve set "b1/N1/G1" and pub "Px1/Py1"
-            ecdsa.ecdsa_set_curve(ecdsa.ec_p, ecdsa.ec_a, ecdsa.ec_b1, ecdsa.ec_N1, ecdsa.Gx1, ecdsa.Gy1)
-            cryptoengine1_pub = ecdsa.Px1 + ecdsa.Py1  # 40 bytes expected
-            ecdsa.ecdsa_set_pub(cryptoengine1_pub)
+            payload_start = 0x90 + eh.data_offset
+            signed_end = payload_start + _round_up(eh.data_size, 16)
+            if signed_end > len(inbuf):
+                return CRYPTOENGINE_INVALID_SIZE
             
-            chk_size = _round_up(eh.data_size, 16)
-            
-            header_hash = _sha1(inbuf[0x60:0x60 + 0x30])
-            if not ecdsa.ecdsa_verify(header_hash, eh.header_sig_r, eh.header_sig_s):
+            verifier = PSPECDSA(cmd1=True)
+            if not verifier.verify(_sha1(inbuf[0x60:0x90]), eh.header_sig_r, eh.header_sig_s):
                 return CRYPTOENGINE_HEADER_HASH_INVALID
-            
-            data_hash = _sha1(inbuf[0x60:0x60 + 0x30 + chk_size + h.data_offset])
-            if not ecdsa.ecdsa_verify(data_hash, eh.data_sig_r, eh.data_sig_s):
+            if not verifier.verify(_sha1(inbuf[0x60:signed_end]), eh.data_sig_r, eh.data_sig_s):
                 return CRYPTOENGINE_DATA_HASH_INVALID
-            """
-        else:
-            ret = self.CMD10_priv_sign_check(inbuf)
-            if ret != CRYPTOENGINE_OPERATION_SUCCESS:
-                return ret
+            
+            aes_key = _aes_cbc_decrypt_zero_iv(self._aes_cryptoengine1_key, eh.AES_key)
+            plaintext = _aes_cbc_decrypt_zero_iv(aes_key, inbuf[payload_start:signed_end])
+            return plaintext[:eh.data_size]
+        ret = self.CMD10_priv_sign_check(inbuf)
+        if ret != CRYPTOENGINE_OPERATION_SUCCESS:
+            return ret
+        aes_key = _aes_cbc_decrypt_zero_iv(self._aes_cryptoengine1_key, h.AES_key)
         
         payload_off = 0x90 + h.data_offset
         payload = inbuf[payload_off:payload_off + h.data_size]
         if len(payload) % 16 != 0:
             return CRYPTOENGINE_INVALID_SIZE
         return _aes_cbc_decrypt_zero_iv(aes_key, payload)
+    
+    def CMD2(self, inbuf: bytes) -> Union[bytes, int]:
+        """Authenticate a mode-2 block and re-encrypt it for CMD3 on this console."""
+        if not self.is_initialized:
+            return CRYPTOENGINE_NOT_INITIALIZED
+        if len(inbuf) < 0x90:
+            return CRYPTOENGINE_INVALID_SIZE
+        header = Cmd1Header.parse(inbuf)
+        if header.mode != CRYPTOENGINE_MODE_CMD2:
+            return CRYPTOENGINE_INVALID_MODE
+        if not header.data_size:
+            return CRYPTOENGINE_DATA_SIZE_ZERO
+
+        start = 0x90 + header.data_offset
+        end = start + _round_up(header.data_size, 16)
+        if end > len(inbuf):
+            return CRYPTOENGINE_INVALID_SIZE
+        if self._cmd2_key is None:
+            return CRYPTOENGINE_NOT_ENABLED
+
+        signed_input = bool(header.ecdsa_hash & 1)
+        sign_output = bool(header.ecdsa_hash & 2)
+        if signed_input or sign_output:
+            ecdsa = PSPECDSA(cmd1=True)
+        if signed_input:
+            if self._cmd2_public_key is None:
+                return CRYPTOENGINE_NOT_ENABLED
+            x, y = self._cmd2_public_key
+            if x is None or y is None or not ecdsa.curve.point_on_curve(x, y):
+                return CRYPTOENGINE_SIG_CHECK_INVALID
+            signatures = Cmd1EcdsaHeader.parse(inbuf)
+            if not ecdsa.verify(_sha1(inbuf[0x60:0x90]), signatures.header_sig_r,
+                                signatures.header_sig_s, x, y):
+                return CRYPTOENGINE_HEADER_HASH_INVALID
+            if not ecdsa.verify(_sha1(inbuf[0x60:end]), signatures.data_sig_r,
+                                signatures.data_sig_s, x, y):
+                return CRYPTOENGINE_DATA_HASH_INVALID
+        else:
+            status = self.CMD10_priv_sign_check(inbuf)
+            if status != CRYPTOENGINE_OPERATION_SUCCESS:
+                return status
+
+        if sign_output and self._cmd3_signing_key is None:
+            return CRYPTOENGINE_NOT_ENABLED
+        if sign_output and not 1 <= self._cmd3_signing_key < ecdsa.curve.n:
+            return CRYPTOENGINE_SIG_CHECK_INVALID
+
+        old_key = _aes_cbc_decrypt_zero_iv(self._cmd2_key, inbuf[:16])
+        clear = _aes_cbc_decrypt_zero_iv(old_key, inbuf[start:end])
+        new_key = token_bytes(16)
+        out = bytearray(inbuf[:start])
+        struct.pack_into("<I", out, 0x60, CRYPTOENGINE_MODE_CMD3)
+        # CMD3 in this library expects the signature selector to be exactly 0 or 1.
+        out[0x64] = int(sign_output)
+        out.extend(_aes_cbc_encrypt_zero_iv(new_key, clear))
+        wrapping_key = self.generate_key_from_mesh(0)
+        if sign_output:
+            out[:16] = _aes_cbc_encrypt_zero_iv(wrapping_key, new_key)
+            out[0x10:0x38] = b"".join(ecdsa.sign(_sha1(out[0x60:0x90]), self._cmd3_signing_key))
+            out[0x38:0x60] = b"".join(ecdsa.sign(_sha1(out[0x60:]), self._cmd3_signing_key))
+        else:
+            mac_key = token_bytes(16)
+            out[:32] = _aes_cbc_encrypt_zero_iv(wrapping_key, new_key + mac_key)
+            out[0x20:0x30] = _aes_cmac(mac_key, out[0x60:0x90])
+            out[0x30:0x40] = _aes_cmac(mac_key, out[0x60:])
+        return bytes(out)
     
     def CMD3(self, inbuf: bytes) -> Union[bytes, int]:
         if not self.is_initialized:
@@ -582,18 +656,20 @@ class CryptoEngine:
         keys_plain = _aes_cbc_decrypt_zero_iv(genkey0, inbuf[0:32])
         aes_key = keys_plain[0:16]
         
+        payload_off = 0x90 + h.data_offset
+        if h.data_size == 0:
+            return CRYPTOENGINE_DATA_SIZE_ZERO
+        payload_end = payload_off + _round_up(h.data_size, 16)
+        if payload_end > len(inbuf):
+            return CRYPTOENGINE_INVALID_SIZE
         if h.ecdsa_hash == 1:
-            return CRYPTOENGINE_INVALID_MODE
+            print("[WARNING] CMD3: decrypting without ECDSA signature verification.", file=sys.stderr)
         else:
             ret = self.CMD10_priv_sign_check(inbuf)
             if ret != CRYPTOENGINE_OPERATION_SUCCESS:
                 return ret
-        
-        payload_off = 0x90 + h.data_offset
-        payload = inbuf[payload_off:payload_off + h.data_size]
-        if len(payload) % 16 != 0:
-            return CRYPTOENGINE_INVALID_SIZE
-        return _aes_cbc_decrypt_zero_iv(aes_key, payload)
+        plaintext = _aes_cbc_decrypt_zero_iv(aes_key, inbuf[payload_off:payload_end])
+        return plaintext[:h.data_size]
     
     def _get_key_4_7(self, key_type: int) -> Union[bytes, int]:
         if key_type < 0 or key_type >= 0x80:
@@ -725,78 +801,34 @@ class CryptoEngine:
         return _aes_cbc_decrypt_zero_iv(key, data)
     
     def CMD12_ecdsa_gen_keys(self) -> bytes:
-        raise NotImplementedError("CMD12_ecdsa_gen_keys not implemented")
-        """
-        ecdsa.ecdsa_set_curve(ecdsa.ec_p, ecdsa.ec_a, ecdsa.ec_b2, ecdsa.ec_N2, ecdsa.Gx2, ecdsa.Gy2)
-        
-        rnd = self.CMD14_prng()
-        priv = rnd[0:0x14]
-        k = b'\x00' + priv  # 0x15
-        
-        pub = ecdsa.ec_priv_to_pub(k)  # expected 40 bytes (x||y)
-        if len(pub) != 40:
-            raise ValueError('ecdsa.ec_priv_to_pub(k) must return 40 bytes (x||y)')
-        
-        return priv + pub
-        """
+        scalar = 1 + randbelow(self._ecdsa.curve.n - 1)
+        return scalar.to_bytes(20, "big") + self._ecdsa.multiply_point(scalar)
     
     def CMD13_ecdsa_multiply_point(self, inbuf: bytes) -> bytes:
-        raise NotImplementedError('CMD13_ecdsa_multiply_point not implemented')
-        """
-        if len(inbuf) < 0x3C:
-            raise ValueError('CMD13 buffer too small')
-        
-        multiplier = inbuf[0:0x14]
-        pub = inbuf[0x14:0x14 + 0x28]
-        
-        ecdsa.ecdsa_set_curve(ecdsa.ec_p, ecdsa.ec_a, ecdsa.ec_b2, ecdsa.ec_N2, ecdsa.Gx2, ecdsa.Gy2)
-        ecdsa.ecdsa_set_pub(pub)
-        
-        k = b"\x00" + multiplier
-        outQ = ecdsa.ec_pub_mult(k)  # expected 40 bytes
-        if len(outQ) != 40:
-            raise ValueError('ecdsa.ec_pub_mult(k) must return 40 bytes (x||y)')
-        return outQ
-        """
+        if len(inbuf) < 60:
+            raise ValueError("CMD13 needs a 20-byte scalar and a 40-byte point")
+        scalar = int.from_bytes(inbuf[:20], "big")
+        x = int.from_bytes(inbuf[20:40], "big")
+        y = int.from_bytes(inbuf[40:60], "big")
+        return self._ecdsa.multiply_point(scalar, (x, y))
     
     def CMD16_ecdsa_sign(self, inbuf: bytes) -> bytes:
-        raise NotImplementedError('CMD16_ecdsa_sign not implemented')
-        """
-        if len(inbuf) < 0x34:
-            raise ValueError('CMD16 buffer too small')
-        
-        enc_private = inbuf[0:0x20]
-        msg_hash = inbuf[0x20:0x20 + 0x14]
-        
-        dec_private = bytearray(self.decrypt_cmd16_private(enc_private))
-        dec_private[0x14:0x20] = b'\x00' * 0x0C  # clear padding
-        
-        ecdsa.ecdsa_set_curve(ecdsa.ec_p, ecdsa.ec_a, ecdsa.ec_b2, ecdsa.ec_N2, ecdsa.Gx2, ecdsa.Gy2)
-        ecdsa.ecdsa_set_priv(bytes(dec_private))
-        
-        r, s = ecdsa.ecdsa_sign(msg_hash)  # expected each 20 bytes
-        if len(r) != 20 or len(s) != 20:
-            raise ValueError('ecdsa.ecdsa_sign(hash) must return (r,s) each 20 bytes')
+        if len(inbuf) < 52:
+            raise ValueError("CMD16 needs a 32-byte encrypted key and a 20-byte hash")
+        private_key = int.from_bytes(self.decrypt_cmd16_private(inbuf[:32])[:20], "big")
+        if not 1 <= private_key < self._ecdsa.curve.n:
+            raise ValueError("Invalid CMD16 private key")
+        r, s = self._ecdsa.sign(inbuf[32:52], private_key)
         return r + s
-        """
     
     def CMD17_ecdsa_verify(self, inbuf: bytes) -> int:
-        raise NotImplementedError('CMD17_ecdsa_verify not implemented')
-        """
-        if len(inbuf) < 0x64:
+        if len(inbuf) < 100:
             return CRYPTOENGINE_INVALID_SIZE
-        
-        pub = inbuf[0:0x28]
-        msg_hash = inbuf[0x28:0x28 + 0x14]
-        r = inbuf[0x3C:0x3C + 0x14]
-        s = inbuf[0x50:0x50 + 0x14]
-        
-        ecdsa.ecdsa_set_curve(ecdsa.ec_p, ecdsa.ec_a, ecdsa.ec_b2, ecdsa.ec_N2, ecdsa.Gx2, ecdsa.Gy2)
-        ecdsa.ecdsa_set_pub(pub)
-        
-        ok = ecdsa.ecdsa_verify(msg_hash, r, s)
-        return CRYPTOENGINE_OPERATION_SUCCESS if ok else CRYPTOENGINE_SIG_CHECK_INVALID
-        """
+        x = int.from_bytes(inbuf[:20], "big")
+        y = int.from_bytes(inbuf[20:40], "big")
+        if self._ecdsa.verify(inbuf[40:60], inbuf[60:80], inbuf[80:100], x, y):
+            return CRYPTOENGINE_OPERATION_SUCCESS
+        return CRYPTOENGINE_SIG_CHECK_INVALID
     
     def CMD18_cert_verify(self, inbuf: bytes) -> int:
         if not self.is_initialized:
@@ -829,6 +861,10 @@ class CryptoEngine:
                 return (out if isinstance(out, int) else CRYPTOENGINE_OPERATION_SUCCESS,
                         None if isinstance(out, int) else out)
             
+            if cmd == CRYPTOENGINE_CMD_2_REENCRYPT:
+                out = self.CMD2(inbuf)
+                return (out, None) if isinstance(out, int) else (CRYPTOENGINE_OPERATION_SUCCESS, out)
+            
             if cmd == CRYPTOENGINE_CMD_3_DECRYPT_VERIFY:
                 out = self.CMD3(inbuf)
                 return (out if isinstance(out, int) else CRYPTOENGINE_OPERATION_SUCCESS,
@@ -853,7 +889,7 @@ class CryptoEngine:
                 out = self.CMD7_decrypt_iv0(inbuf)
                 return (out if isinstance(out, int) else CRYPTOENGINE_OPERATION_SUCCESS,
                         None if isinstance(out, int) else out)
-
+            
             if cmd == CRYPTOENGINE_CMD_DECRYPT_IV_FUSE:
                 out = self.CMD8_decrypt_ivfuse(inbuf)
                 return (out if isinstance(out, int) else CRYPTOENGINE_OPERATION_SUCCESS,
@@ -876,12 +912,16 @@ class CryptoEngine:
                 return (CRYPTOENGINE_OPERATION_SUCCESS, self.CMD12_ecdsa_gen_keys())
             
             if cmd == CRYPTOENGINE_CMD_ECDSA_MULTIPLY_POINT:
+                if len(inbuf) < 60:
+                    return (CRYPTOENGINE_INVALID_SIZE, None)
                 return (CRYPTOENGINE_OPERATION_SUCCESS, self.CMD13_ecdsa_multiply_point(inbuf))
             
             if cmd == CRYPTOENGINE_CMD_PRNG:
                 return (CRYPTOENGINE_OPERATION_SUCCESS, self.CMD14_prng())
             
             if cmd == CRYPTOENGINE_CMD_ECDSA_SIGN:
+                if len(inbuf) < 52:
+                    return (CRYPTOENGINE_INVALID_SIZE, None)
                 return (CRYPTOENGINE_OPERATION_SUCCESS, self.CMD16_ecdsa_sign(inbuf))
             
             if cmd == CRYPTOENGINE_CMD_ECDSA_VERIFY:

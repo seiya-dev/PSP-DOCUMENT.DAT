@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
+"""ECDSA operations on the PSP 160-bit curve."""
 
 import hashlib
-from typing import Optional, Tuple
-import random
+from secrets import randbelow
+from typing import Tuple
+
 
 # PSP key constants
 PSP_KEYS = {
+    'KCMD1_PUBKEY_X': 0xED9CE58234E61A53C685D64D51D0236BC3B5D4B9,
+    'KCMD1_PUBKEY_Y': 0x049DF1A075C0E04FB344858B61B79B69A63D2C39,
     'EDATA_PUBKEY_X': 0x1F072BCCC162F2CFAEA0E7F4CDFD9CAEC6C45521,
     'EDATA_PUBKEY_Y': 0x5301F4E370C3EDE2D4F5DBC3A7DE8CAAE8AD5B7D,
     'EDATA_PRIVKEY':  0xE5C4D0A8249A6F27E5E0C9D534F4DA15223F42AD,
@@ -13,16 +17,23 @@ PSP_KEYS = {
 
 # Curve Init
 class PSPCurve:
-    def __init__(self):
+    def __init__(self, *, cmd1=False):
         # PSP 160-bit curve parameters
         self.p = 0xFFFFFFFFFFFFFFFF00000001FFFFFFFFFFFFFFFF  # Prime field
         self.a = 0xFFFFFFFFFFFFFFFF00000001FFFFFFFFFFFFFFFC  # Curve coefficient a
-        self.b = 0xA68BEDC33418029C1D3CE33B9A321FCCBB9E0F0B  # Curve coefficient b
-        self.n = 0xFFFFFFFFFFFFFFFEFFFFB5AE3C523E63944F2127  # Curve order (number of points)
         
-        # Generator point G (base point)
-        self.Gx = 0x128EC4256487FD8FDF64E2437BC0A1F6D5AFDE2C
-        self.Gy = 0x5958557EB1DB001260425524DBC379D5AC5F4ADF
+        # KIRK CMD1 uses curve 1; EDATA and CMD12-17 use curve 2.
+        
+        if cmd1:
+            self.b = 0x65D1488C0359E234ADC95BD3908014BD91A525F9
+            self.n = 0xFFFFFFFFFFFFFFFF0001B5C617F290EAE1DBAD8F
+            self.Gx = 0x2259ACEE15489CB096A882F0AE1CF9FD8EE5F8FA
+            self.Gy = 0x604358456D0A1CB2908DE90F27D75C82BEC108C0
+        else:
+            self.b = 0xA68BEDC33418029C1D3CE33B9A321FCCBB9E0F0B
+            self.n = 0xFFFFFFFFFFFFFFFEFFFFB5AE3C523E63944F2127
+            self.Gx = 0x128EC4256487FD8FDF64E2437BC0A1F6D5AFDE2C
+            self.Gy = 0x5958557EB1DB001260425524DBC379D5AC5F4ADF
         
         # Verify curve is valid
         self._verify_curve()
@@ -49,26 +60,33 @@ class PSPCurve:
     
     def point_on_curve(self, x: int, y: int) -> bool:
         """Check if point (x, y) is on the curve."""
+        if not (0 <= x < self.p and 0 <= y < self.p):
+            return False
         left = pow(y, 2, self.p)
         right = (pow(x, 3, self.p) + self.a * x + self.b) % self.p
         return left == right
 
 class PSPECDSA:
     """Complete PSP ECDSA implementation."""
-    def __init__(self, verbose: bool = False):
-        self.curve = PSPCurve()
+    def __init__(self, verbose: bool = False, *, cmd1=False):
+        self.curve = PSPCurve(cmd1=cmd1)
         self.verbose = verbose
         
         # PSP public keys
+        self.KCMD1_PUBKEY_X = PSP_KEYS['KCMD1_PUBKEY_X']
+        self.KCMD1_PUBKEY_Y = PSP_KEYS['KCMD1_PUBKEY_Y']
         self.EDATA_PUBKEY_X = PSP_KEYS['EDATA_PUBKEY_X']
         self.EDATA_PUBKEY_Y = PSP_KEYS['EDATA_PUBKEY_Y']
         
-        # Verify EDATA public key is on curve
-        if not self.curve.point_on_curve(self.EDATA_PUBKEY_X, self.EDATA_PUBKEY_Y):
-            raise ValueError("EDATA public key is not on curve")
+        if cmd1:
+            self._public_key = (self.KCMD1_PUBKEY_X, self.KCMD1_PUBKEY_Y)
+        else:
+            self._public_key = (self.EDATA_PUBKEY_X, self.EDATA_PUBKEY_Y)
         
+        if not self.curve.point_on_curve(*self._public_key):
+            raise ValueError("Public key is not on the selected PSP curve")
         if verbose:
-            print(f"✓ EDATA public key verified (on curve)")
+            print("PSP public key verified (on curve)")
     
     def _mod_inverse(self, a: int, m: int) -> int:
         """Modular inverse using extended Euclidean algorithm."""
@@ -85,7 +103,7 @@ class PSPECDSA:
             high, low = low, new
         
         return lm % m
-    
+
     def _point_add(self, P, Q):
         """Point addition on elliptic curve."""
         if P is None:
@@ -111,7 +129,7 @@ class PSPECDSA:
         y3 = (s * (x1 - x3) - y1) % self.curve.p
         
         return (x3, y3)
-    
+
     def _point_mul(self, k, P):
         """Scalar multiplication using double-and-add algorithm."""
         result = None
@@ -124,14 +142,30 @@ class PSPECDSA:
             k >>= 1
         
         return result
-    
+
+    def multiply_point(self, scalar: int, point=None) -> bytes:
+        """Return scalar times the supplied point (default G) as 20-byte X and Y."""
+        if not 1 <= scalar < self.curve.n:
+            raise ValueError("Scalar outside curve order")
+        if point is None:
+            point = (self.curve.Gx, self.curve.Gy)
+        x, y = point
+        if not self.curve.point_on_curve(x, y):
+            raise ValueError("Invalid PSP curve point")
+        result = self._point_mul(scalar, point)
+        if result is None:
+            raise ValueError("Point at infinity cannot be encoded")
+        x, y = result
+        return x.to_bytes(20, "big") + y.to_bytes(20, "big")
+
     def verify(self, hash_bytes: bytes, r_bytes: bytes, s_bytes: bytes,
                pubkey_x: int = None, pubkey_y: int = None) -> bool:
         try:
-            # Use EDATA public key by default
             if pubkey_x is None:
-                pubkey_x = self.EDATA_PUBKEY_X
-                pubkey_y = self.EDATA_PUBKEY_Y
+                pubkey_x, pubkey_y = self._public_key
+            
+            if pubkey_y is None or not self.curve.point_on_curve(pubkey_x, pubkey_y):
+                return False
             
             # Convert bytes to integers
             r = int.from_bytes(r_bytes, 'big')
@@ -201,14 +235,14 @@ class PSPECDSA:
                 print(f"  Signature: {'VALID' if result else 'INVALID'}")
             
             return result
-            
+        
         except Exception as e:
             if self.verbose:
                 print(f"  Error: {e}")
                 import traceback
                 traceback.print_exc()
             return False
-    
+
     def sign(self, hash_bytes: bytes, private_key: int, k: int = None) -> Tuple[bytes, bytes]:
         """
         Generate PSP ECDSA signature.
@@ -217,7 +251,7 @@ class PSPECDSA:
             hash_bytes: SHA1 hash (20 bytes)
             private_key: Private key (integer)
             k: Random value (optional, for testing)
-            
+        
         Returns:
             (r_bytes, s_bytes) signature
         """
@@ -227,7 +261,10 @@ class PSPECDSA:
         
         # Generate random k if not provided
         if k is None:
-            k = random.randrange(1, self.curve.n)
+            k = 1 + randbelow(self.curve.n - 1)
+        
+        if not 1 <= k < self.curve.n:
+            raise ValueError("k must be in the range [1, n-1]")
         
         # Calculate (x1, y1) = k * G
         G = (self.curve.Gx, self.curve.Gy)
@@ -255,9 +292,7 @@ class PSPECDSA:
         
         if self.verbose:
             print(f"\nECDSA Signature Generation:")
-            print(f"  Private key: 0x{private_key:040x}")
             print(f"  Hash (z): 0x{z:040x}")
-            print(f"  Random k: 0x{k:040x}")
             print(f"  r: 0x{r:040x}")
             print(f"  s: 0x{s:040x}")
         
