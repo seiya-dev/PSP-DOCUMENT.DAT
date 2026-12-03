@@ -86,6 +86,11 @@ class PS1Doc(object):
                 try:
                     in_buf, install_id = bbox_decrypt_blob(header + in_buf)
                     print(f'  > SECURE INSTALL ID: {" ".join(f"{v:02X}" for v in install_id)}')
+                    if not os.path.isfile(f'./out_dat_ps1/{self.data.file_info.name}_DEC.DAT'):
+                        Path(f'./out_dat_ps1').mkdir(parents=True, exist_ok=True)
+                        ofile = open(f'./out_dat_ps1/{self.data.file_info.name}_DEC.DAT', 'wb')
+                        ofile.write(in_buf)
+                        ofile.close()
                     is_enc = 0
                 except BBoxException:
                     pass
