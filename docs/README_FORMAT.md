@@ -1,6 +1,6 @@
 # DOCUMENT.DAT Format
 
-PS1 documents occur in two layouts that share the same 16-byte PGD prefix. In the layout below, the DOC header, info block and page data are protected separately. In the [type-1 PGD container](#type-1-pgd-container), one encrypted payload holds the entire document.
+PS1 manuals occur in two layouts that share the same 16-byte PGD prefix. In the layout below, the DOC header, info block and page data are protected separately. In the [type-1 PGD container](#type-1-pgd-container), one encrypted payload holds the entire document.
 
 | Name                                        |
 |---------------------------------------------|
