@@ -299,7 +299,7 @@ class PSPDoc(object):
 ###################
 
 def readDocs():
-    docs = [p.as_posix() for p in Path('./in_pspdocs').glob('*.dat')]
+    docs = [p.as_posix() for p in Path('./in_pspdocs').glob('*.[dD][aA][tT]')]
     
     for di in range(len(docs)):
         PSPDoc(f'{docs[di]}').readDocData()

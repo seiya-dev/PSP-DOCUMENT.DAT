@@ -75,8 +75,8 @@ def search_secure_install_id(data):
                 keys_bin = get_secure_install_id(chunk, 0)
                 
                 # pgd = bytes(data[pos:])
-                # b1, b2 = bbox_decrypt_blob(pgd)
-                # print(hexdump(b2, pos-psar_off))
+                # data, install_id, dnas_key = bbox_decrypt_blob(pgd)
+                # print(hexdump(install_id, pos-psar_off))
                 
                 print(f'  KEY FOUND: {keys_bin.hex().upper()}')
                 

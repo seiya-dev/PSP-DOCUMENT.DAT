@@ -466,7 +466,10 @@ def bbox_decrypt(buf: bytearray, seed: int, vkey: bytes, hdr_key: bytes, type_: 
     BBCipherUpdate(ckey, buf)
     BBCipherFinal(ckey)
 
-def bbox_verify_header(buf: bytearray, secure_install_id: Optional[bytes], flag: int) -> bool:
+def bbox_verify_header(buf: bytearray, secure_install_id: Optional[bytes], flag: Optional[int] = None) -> bool:
+    return _verify_header_key(buf, secure_install_id, flag) is not None
+
+def _verify_header_key(buf: bytearray, secure_install_id: Optional[bytes], flag: Optional[int] = None) -> Optional[bytes]:
     if len(buf) < 0x90:
         _raise(ERROR_INVALID_FORMAT, 'BBox: Header minimal size is 0x90 bytes')
     
@@ -478,27 +481,29 @@ def bbox_verify_header(buf: bytearray, secure_install_id: Optional[bytes], flag:
         _raise(ERROR_UNKNOWN_VERSION, 'BBox: Only version 1 is supported')
     
     box_type = struct.unpack_from('<I', buf, 8)[0]
-    type_ = 2
-    
     if box_type == 1:
-        flag |= 4
         type_ = 1
+    elif box_type == 0 and not ((flag or 0) & 4):
+        type_ = 2
     else:
-        if box_type != 0 or (flag & 4) != 0:
-            _raise(ERROR_INVALID_FORMAT, 'BBox: Verify header failed, bad box type')
+        _raise(ERROR_INVALID_FORMAT, 'BBox: Verify header failed, bad box type')
     
-    dnas_key = None
-    if (flag & 2) != 0:
-        dnas_key = _DNAS_KEY1
-    if (flag & 1) != 0:
-        dnas_key = _DNAS_KEY2
-    
-    if dnas_key is None:
+    if flag is None:
+        candidates = (_DNAS_KEY1, _DNAS_KEY2)
+    elif flag & 1:
+        candidates = (_DNAS_KEY2,)
+    elif flag & 2:
+        candidates = (_DNAS_KEY1,)
+    else:
         _raise(ERROR_INVALID_ARG, 'BBox: Verify header failed, bad DNAS flag')
     
-    mac_ok = bbox_mac_check(bytes(buf[:0x80]), dnas_key, bytes(buf[0x80:0x90]), type_)
-    if not mac_ok:
-        return False
+    header = bytes(buf[:0x80])
+    digest = bytes(buf[0x80:0x90])
+    for dnas_key in candidates:
+        if bbox_mac_check(header, dnas_key, digest, type_):
+            break
+    else:
+        return None
     
     if secure_install_id is not None:
         if len(secure_install_id) != 16:
@@ -506,7 +511,7 @@ def bbox_verify_header(buf: bytearray, secure_install_id: Optional[bytes], flag:
         
         mac_ok = bbox_mac_check(bytes(buf[:0x70]), secure_install_id, bytes(buf[0x70:0x80]), type_)
         if not mac_ok:
-            return False
+            return None
         
         # decrypt header segment: buf+0x30 size 0x30, hdr_key=buf+0x10
         segment = bytearray(buf[0x30:0x60])
@@ -515,42 +520,42 @@ def bbox_verify_header(buf: bytearray, secure_install_id: Optional[bytes], flag:
         
         # version check
         if struct.unpack_from('<I', buf, 0x40)[0] != 0:
-            return False
+            return None
         
         # blob block size
         if struct.unpack_from('<I', buf, 0x48)[0] != 0x400:
-            return False
+            return None
     
-    return True
+    return dnas_key
 
 # ============================================================
 # API
 # ============================================================
 
 def io_filemgr_bbox_decrypt(inbuf: bytearray, outbuf: bytearray) -> Tuple[int, bytes]:
+    size, install_id, _ = _decrypt_into(inbuf, outbuf)
+    return size, install_id
+
+def _decrypt_into(inbuf: bytearray, outbuf: bytearray) -> Tuple[int, bytes, bytes]:
     # calculated secure_install_id
     calc_id = bytearray(0x10)
     
     box_type = struct.unpack_from('<I', inbuf, 8)[0]
     if box_type == 0:
         type_ = 2
-    if box_type == 1:
+    elif box_type == 1:
         type_ = 1
-    if type_ is None:
+    else:
         print('io_filemgr_bbox_decrypt: Bad BBox type')
-        return -1, calc_id
+        return -1, calc_id, b''
     
     get_calc_id = get_secure_install_id(bytes(inbuf), type_)
     calc_id[:0x10] = get_calc_id
     
-    flag = 2
-    if type_ == 2:
-        flag = 1
-    
-    head_ok = bbox_verify_header(inbuf, bytes(calc_id), flag)
-    if not head_ok:
+    dnas_key = _verify_header_key(inbuf, bytes(calc_id))
+    if dnas_key is None:
         print('io_filemgr_bbox_decrypt: Header verification failed')
-        return -1, calc_id
+        return -1, calc_id, b''
     
     # Note:
     # bbox_verify_header decrypted buffer: inbuf[0x30:0x60]
@@ -566,7 +571,7 @@ def io_filemgr_bbox_decrypt(inbuf: bytearray, outbuf: bytearray) -> Tuple[int, b
     
     if (align_size + block_num * 0x10) > len(inbuf):
         print('io_filemgr_bbox_decrypt: Invalid data size')
-        return -1, calc_id
+        return -1, calc_id, b''
     
     # check data table mac
     mac_ok = bbox_mac_check(
@@ -578,7 +583,7 @@ def io_filemgr_bbox_decrypt(inbuf: bytearray, outbuf: bytearray) -> Tuple[int, b
     
     if not mac_ok:
         print('io_filemgr_bbox_decrypt: Data verification failed')
-        return -1, calc_id
+        return -1, calc_id, b''
     
     data_region = bytearray(inbuf[0x90:0x90 + align_size])
     bbox_decrypt(data_region, 0, bytes(calc_id), bytes(inbuf[0x30:0x40]), type_)
@@ -586,20 +591,23 @@ def io_filemgr_bbox_decrypt(inbuf: bytearray, outbuf: bytearray) -> Tuple[int, b
     
     payload = bytes(inbuf[data_offset:data_offset + data_size])
     outbuf[:data_size] = payload
-    return data_size, calc_id
+    return data_size, calc_id, dnas_key
 
-def bbox_decrypt_blob(blob: bytes) -> Tuple[bytes, bytes]:
+def bbox_decrypt_blob(blob: bytes) -> Tuple[bytes, bytes, bytes]:
+    """Return the payload, Secure Install ID and verified DNAS key."""
     inbuf = bytearray(blob)
     outbuf = bytearray(len(blob))
     
-    outbuf_len, secure_install_id = io_filemgr_bbox_decrypt(inbuf, outbuf)
+    outbuf_len, secure_install_id, dnas_key = _decrypt_into(inbuf, outbuf)
     if outbuf_len < 0:
         _raise(outbuf_len, 'BBox: Blob decrypt failed, bad output data')
     
-    return bytes(outbuf[:outbuf_len]), bytes(secure_install_id)
+    return bytes(outbuf[:outbuf_len]), bytes(secure_install_id), dnas_key
 
-def bbox_encrypt_blob(blob: bytes, secure_install_id: bytes) -> bytes:
-    """Return a type-1 PGD container encrypted with the given 16-byte ID."""
+def bbox_encrypt_blob(blob: bytes, secure_install_id: bytes, dnas_key: bytes = _DNAS_KEY1) -> bytes:
+    """Encrypt a type-1 PGD using _DNAS_KEY1 or _DNAS_KEY2 for the header MAC."""
+    if dnas_key not in (_DNAS_KEY1, _DNAS_KEY2):
+        _raise(ERROR_INVALID_ARG, 'dnas_key must be _DNAS_KEY1 or _DNAS_KEY2')
     if len(secure_install_id) != 16:
         _raise(ERROR_INVALID_ARG, 'secure_install_id must be 16 bytes')
     if len(blob) > 0xFFFFFFFF:
@@ -630,5 +638,5 @@ def bbox_encrypt_blob(blob: bytes, secure_install_id: bytes) -> bytes:
     header[0x30:0x60] = descriptor
     header[0x60:0x70] = bbox_mac_gen(table, secure_install_id, box_type)
     header[0x70:0x80] = bbox_mac_gen(header[:0x70], secure_install_id, box_type)
-    header[0x80:0x90] = bbox_mac_gen(header[:0x80], _DNAS_KEY1, box_type)
+    header[0x80:0x90] = bbox_mac_gen(header[:0x80], dnas_key, box_type)
     return b''.join((header, payload, table))

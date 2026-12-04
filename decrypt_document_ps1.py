@@ -84,7 +84,7 @@ class PS1Doc(object):
             
             if in_buf[0x70:0x80] != sha1hash(in_buf[:0x60]):
                 try:
-                    in_buf, install_id = bbox_decrypt_blob(header + in_buf)
+                    in_buf, install_id, _ = bbox_decrypt_blob(header + in_buf)
                     print(f'  > SECURE INSTALL ID: {" ".join(f"{v:02X}" for v in install_id)}')
                     if not os.path.isfile(f'./out_dat_ps1/{self.data.file_info.name}_DEC.DAT'):
                         Path(f'./out_dat_ps1').mkdir(parents=True, exist_ok=True)
@@ -291,7 +291,7 @@ class PS1Doc(object):
 ###################
 
 def readDocs():
-    docs = [p.as_posix() for p in Path('./in_ps1docs').glob('*.dat')]
+    docs = [p.as_posix() for p in Path('./in_ps1docs').glob('*.[dD][aA][tT]')]
     
     for di in range(len(docs)):
         PS1Doc(f'{docs[di]}').readDocData()

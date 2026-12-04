@@ -74,7 +74,7 @@ def free_edata(name: str, buf: bytes):
     
     # decrypt
     try:
-        binkey, install_id = bbox_decrypt_blob(pgd_data)
+        binkey, install_id, _ = bbox_decrypt_blob(pgd_data)
     except BBoxException as err:
         print(f'  > [ERROR] Code: {err.code}, MSG: {err}')
         print(f"  > BAD EDAT FILE")
